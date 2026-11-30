@@ -25,7 +25,8 @@ fn assert_encoded_stage_load(proto: &skippy_stage_proto::LoadStage) {
 fn assert_decoded_stage_load(decoded: &crate::inference::skippy::StageLoadRequest) {
     assert_eq!(decoded.source_model_bytes, Some(123_456_789));
     assert!(!decoded.continuous_batching);
-    assert_eq!(decoded.model_path.as_deref(), Some("/models/demo.gguf"));
+    assert!(decoded.model_path.is_none());
+    assert_eq!(decoded.bind_addr, "127.0.0.1:0");
     assert_eq!(decoded.mmap, Some(false));
     assert!(decoded.mlock);
     assert_eq!(decoded.projector_use_gpu, Some(false));
@@ -378,7 +379,9 @@ fn stage_load_proto_carries_a_split_dflash_plan() {
 
     let decoded = stage_load_from_proto(stage_load_to_proto(load)).unwrap();
 
-    assert_eq!(decoded.dflash, Some(plan));
+    let mut expected = plan;
+    expected.draft_model_path = None;
+    assert_eq!(decoded.dflash, Some(expected));
 }
 
 #[test]
@@ -452,23 +455,20 @@ fn a_stage_load_from_a_peer_without_split_dflash_has_no_plan() {
 }
 
 #[test]
-fn a_split_dflash_plan_from_an_older_planner_keeps_its_draft_path() {
+fn a_split_dflash_plan_without_a_pinned_source_drops_the_planner_path() {
     let mut load = stage_load_request();
     load.dflash = Some(skippy_serving::split_dflash::SplitDFlashStage {
         target_layers: vec![2, 62],
         draft_model_path: Some("/models/draft-dflash.gguf".into()),
         ..Default::default()
     });
-    let mut proto = stage_load_to_proto(load);
-    proto.dflash.as_mut().unwrap().draft_source = None;
-
-    let plan = stage_load_from_proto(proto).unwrap().dflash.unwrap();
+    let plan = stage_load_from_proto(stage_load_to_proto(load))
+        .unwrap()
+        .dflash
+        .unwrap();
 
     assert_eq!(plan.draft_source, None);
-    assert_eq!(
-        plan.draft_model_path.as_deref(),
-        Some(std::path::Path::new("/models/draft-dflash.gguf"))
-    );
+    assert!(plan.draft_model_path.is_none());
 }
 
 #[test]
