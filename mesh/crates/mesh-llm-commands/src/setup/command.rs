@@ -1,3 +1,4 @@
+use super::picker::{PICKER_MESSAGE, multi_select};
 use super::prompt::confirm_yes_no;
 use super::service_paths::ServiceInstallContext;
 use super::service_plugin_store::service_plugin_store;
@@ -11,11 +12,12 @@ use super::{
     github::{SetupGitHubOutcome, execute_github_star_plan},
     github_runner::{GhCommandRunner, ProcessGhCommandRunner},
     plan_setup,
+    plugin_disclosure::{PluginDisclosurePlan, plan, plugin_rows, render, render_record},
     service::{ServiceInstallReport, install_service},
 };
 use crate::default_plugins::{
     DEFAULT_PLUGINS, DefaultPlugin, SetupPluginsOutcome, install_default_plugins,
-    pending_default_plugins, retry_helps,
+    install_default_plugins_from_catalog, pending_default_plugins, read_setup_catalog, retry_helps,
 };
 use crate::runtime_native::{
     NativeRuntimeConfigSelection, SetupNativeRuntimeOptions, SetupNativeRuntimeOutcome,
@@ -33,6 +35,9 @@ pub struct SetupCommandArgs<'a> {
     pub options: SetupOptions,
     pub environment: SetupEnvironment,
     pub configured: NativeRuntimeConfigSelection<'a>,
+    /// Experimental `--plugin-disclosure`: show what setup will install
+    /// before the default plugins download.
+    pub plugin_disclosure: bool,
 }
 
 pub async fn run_setup<P, A>(
@@ -59,7 +64,12 @@ where
 
 pub async fn run_setup_command(args: SetupCommandArgs<'_>) -> Result<()> {
     let mut prompter = CliSetupPrompter;
-    let mut actions = CliSetupActions::new(args.environment, args.configured, args.options.verbose);
+    let mut actions = CliSetupActions::new(
+        args.environment,
+        args.configured,
+        args.options.verbose,
+        plan(args.options, args.environment, args.plugin_disclosure),
+    );
     let plan = run_setup(args.options, args.environment, &mut prompter, &mut actions).await?;
     print_setup_summary(&plan, &actions, args.options.verbose);
     Ok(())
@@ -86,6 +96,8 @@ pub(crate) struct CliSetupActions<'a> {
     pub(crate) service_outcome: SetupServiceOutcome,
     pub(crate) github_outcome: SetupGitHubOutcome,
     verbose: bool,
+    /// `--plugin-disclosure` plan; `Off` keeps today's behavior.
+    plugin_disclosure: PluginDisclosurePlan,
 }
 
 impl<'a> CliSetupActions<'a> {
@@ -93,6 +105,7 @@ impl<'a> CliSetupActions<'a> {
         environment: SetupEnvironment,
         configured: NativeRuntimeConfigSelection<'a>,
         verbose: bool,
+        plugin_disclosure: PluginDisclosurePlan,
     ) -> Self {
         Self::with_support(
             environment,
@@ -101,9 +114,11 @@ impl<'a> CliSetupActions<'a> {
             Box::new(CliServiceCommandRunner),
             Box::new(ProcessGhCommandRunner::default()),
             verbose,
+            plugin_disclosure,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_support(
         environment: SetupEnvironment,
         configured: NativeRuntimeConfigSelection<'a>,
@@ -111,6 +126,7 @@ impl<'a> CliSetupActions<'a> {
         service_runner: Box<dyn ServiceCommandRunner>,
         github_runner: Box<dyn GhCommandRunner>,
         verbose: bool,
+        plugin_disclosure: PluginDisclosurePlan,
     ) -> Self {
         Self {
             environment,
@@ -124,6 +140,7 @@ impl<'a> CliSetupActions<'a> {
             service_outcome: SetupServiceOutcome::NotRequested,
             github_outcome: SetupGitHubOutcome::NotEvaluated,
             verbose,
+            plugin_disclosure,
         }
     }
 
@@ -142,6 +159,7 @@ impl<'a> CliSetupActions<'a> {
             service_runner,
             github_runner,
             false,
+            PluginDisclosurePlan::Off,
         );
         // A refused loopback port: the plugin step fails at once and tests
         // never reach the network or a real plugin store.
@@ -231,11 +249,16 @@ impl<'a> CliSetupActions<'a> {
                 }
                 Ok(offered_pending) => {
                     pending = offered_pending;
-                    announce_default_plugins(&pending);
-                    let mut progress = crate::plugin::CliPluginProgress::default();
-                    let outcome = install_default_plugins(&pending, &options, &mut progress).await;
-                    progress.finish();
-                    outcome
+                    if self.plugin_disclosure == PluginDisclosurePlan::Off {
+                        announce_default_plugins(&pending);
+                        let mut progress = crate::plugin::CliPluginProgress::default();
+                        let outcome =
+                            install_default_plugins(&pending, &options, &mut progress).await;
+                        progress.finish();
+                        outcome
+                    } else {
+                        self.disclosed_install(&pending, &options).await
+                    }
                 }
             },
             Err(error) => SetupPluginsOutcome::Unavailable(format!("{error:#}")),
@@ -243,6 +266,64 @@ impl<'a> CliSetupActions<'a> {
         print_plugins_warnings(&outcome, &retry, &pending);
         self.plugins_outcome = outcome;
         Ok(())
+    }
+
+    /// `--plugin-disclosure`: read the catalog first so the disclosure shows
+    /// the concrete pin, show what will install, pick from one multi-select
+    /// in attended setup, then install what was kept. Unchecked plugins are
+    /// not recorded as offered, so a later setup offers them again. Never
+    /// fails setup.
+    async fn disclosed_install(
+        &self,
+        pending: &[DefaultPlugin],
+        options: &PluginInstallOptions,
+    ) -> SetupPluginsOutcome {
+        let mut err = mesh_llm_events::console_err();
+        let catalog = match read_setup_catalog(options).await {
+            Ok(catalog) => catalog,
+            Err(error) => return SetupPluginsOutcome::Unavailable(format!("{error:#}")),
+        };
+        let selected = match self.plugin_disclosure {
+            PluginDisclosurePlan::Attended => {
+                let checks = multi_select(PICKER_MESSAGE, &plugin_rows(pending, &catalog))
+                    .unwrap_or_else(|| vec![false; pending.len()]);
+                let _ = writeln!(err, "{}", render_record(pending, &catalog, &checks));
+                let selected: Vec<DefaultPlugin> = pending
+                    .iter()
+                    .zip(&checks)
+                    .filter(|(_, check)| **check)
+                    .map(|(plugin, _)| *plugin)
+                    .collect();
+                if selected.is_empty() {
+                    let _ = writeln!(
+                        err,
+                        "◇ Skipped the default plugins. Install later with `mesh-llm plugins install {}`.",
+                        default_plugin_names(pending)
+                    );
+                    return SetupPluginsOutcome::NotRequested;
+                }
+                selected
+            }
+            _ => {
+                let _ = writeln!(err, "{}", render(pending, &catalog));
+                pending.to_vec()
+            }
+        };
+        let _ = writeln!(
+            err,
+            "◇ Installing {} → {} (checksums verified)",
+            selected
+                .iter()
+                .map(|plugin| plugin.name)
+                .collect::<Vec<_>>()
+                .join(", "),
+            options.store_root.join("installed").display()
+        );
+        let mut progress = crate::plugin::QuietPluginProgress::default();
+        let outcome =
+            install_default_plugins_from_catalog(&selected, &catalog, options, &mut progress).await;
+        progress.finish();
+        outcome
     }
 
     /// Install into the store the node will read: the invoking shell's, or,
@@ -355,6 +436,15 @@ fn shell_quote(value: &str) -> String {
         return value.to_string();
     }
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The pending plugins' names, space-separated, for retry hints.
+fn default_plugin_names(pending: &[DefaultPlugin]) -> String {
+    pending
+        .iter()
+        .map(|plugin| plugin.name)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Setup installs and enables these without a prompt, so say so before the

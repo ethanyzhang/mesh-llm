@@ -29,6 +29,10 @@ pub struct DefaultPlugin {
     /// catalog pin whose default is off instead of changing the plugin's
     /// settings.
     pub min_version: &'static str,
+    /// One-line description shown by setup's `--plugin-disclosure` block.
+    /// Compiled in, so catalog write access cannot change what setup tells
+    /// the operator about the code it installs.
+    pub description: &'static str,
 }
 
 /// Plugins offered once per plugin store: setup never puts one back that the
@@ -38,6 +42,7 @@ pub const DEFAULT_PLUGINS: &[DefaultPlugin] = &[DefaultPlugin {
     name: "capsules",
     github_url: "https://github.com/Mesh-LLM/capsules",
     min_version: "v0.1.26",
+    description: "Keeps a signed, digest-only record of each request this node serves, on the node's own disk.",
 }];
 
 /// Bound on reading the catalog: setup must not hang on a catalog host that
@@ -103,6 +108,24 @@ pub async fn install_default_plugins(
         SETUP_INSTALL_TIMEOUT,
     )
     .await
+}
+
+/// The bounded catalog read for setup's `--plugin-disclosure` flow, which
+/// shows the concrete pin before downloading anything.
+pub async fn read_setup_catalog(options: &PluginInstallOptions) -> Result<PluginCatalog> {
+    read_catalog(options, CATALOG_TIMEOUT).await
+}
+
+/// Install `pending` from a catalog the caller already read. Same outcomes and
+/// bounds as [`install_default_plugins`]; the 600 s budget covers the installs
+/// only, because the catalog read already happened.
+pub async fn install_default_plugins_from_catalog(
+    pending: &[DefaultPlugin],
+    catalog: &PluginCatalog,
+    options: &PluginInstallOptions,
+    progress: &mut impl PluginProgressReporter,
+) -> SetupPluginsOutcome {
+    install_from_catalog(pending, catalog, options, progress).await
 }
 
 async fn read_catalog(options: &PluginInstallOptions, timeout: Duration) -> Result<PluginCatalog> {
@@ -254,25 +277,52 @@ async fn install_pending(
             Ok(catalog) => catalog,
             Err(error) => return SetupPluginsOutcome::Unavailable(format!("{error:#}")),
         };
-        let mut attempt = Attempt::default();
-        for plugin in pending {
-            attempt_plugin(plugin, &catalog, options, progress, &mut attempt).await;
-        }
-        let record_error = record_offered(&options.store_root, &attempt.to_record)
-            .err()
-            .map(|error| format!("{error:#}"));
-        SetupPluginsOutcome::Finished {
-            installed: attempt.installed,
-            unavailable: attempt.unavailable,
-            failed: attempt.failed,
-            record_error,
-        }
+        attempt_all(pending, &catalog, options, progress).await
     };
     match tokio::time::timeout(install_timeout, work).await {
         Ok(outcome) => outcome,
         Err(_) => SetupPluginsOutcome::Unavailable(format!(
             "timed out after {}s; plugins that finished installing before then stay installed (`mesh-llm plugins list`)",
             install_timeout.as_secs()
+        )),
+    }
+}
+
+/// Attempt every pending plugin against an already-read catalog and record
+/// the offers. No timeout of its own: callers wrap it.
+async fn attempt_all(
+    pending: &[DefaultPlugin],
+    catalog: &PluginCatalog,
+    options: &PluginInstallOptions,
+    progress: &mut impl PluginProgressReporter,
+) -> SetupPluginsOutcome {
+    let mut attempt = Attempt::default();
+    for plugin in pending {
+        attempt_plugin(plugin, catalog, options, progress, &mut attempt).await;
+    }
+    let record_error = record_offered(&options.store_root, &attempt.to_record)
+        .err()
+        .map(|error| format!("{error:#}"));
+    SetupPluginsOutcome::Finished {
+        installed: attempt.installed,
+        unavailable: attempt.unavailable,
+        failed: attempt.failed,
+        record_error,
+    }
+}
+
+async fn install_from_catalog(
+    pending: &[DefaultPlugin],
+    catalog: &PluginCatalog,
+    options: &PluginInstallOptions,
+    progress: &mut impl PluginProgressReporter,
+) -> SetupPluginsOutcome {
+    let work = attempt_all(pending, catalog, options, progress);
+    match tokio::time::timeout(SETUP_INSTALL_TIMEOUT, work).await {
+        Ok(outcome) => outcome,
+        Err(_) => SetupPluginsOutcome::Unavailable(format!(
+            "timed out after {}s; plugins that finished installing before then stay installed (`mesh-llm plugins list`)",
+            SETUP_INSTALL_TIMEOUT.as_secs()
         )),
     }
 }
@@ -291,6 +341,7 @@ mod tests {
         name: "alpha",
         github_url: "https://github.com/acme/alpha",
         min_version: "v1.0.0",
+        description: "A test plugin.",
     };
     const DIGEST: &str = "abababababababababababababababababababababababababababababababab";
 
@@ -378,7 +429,8 @@ mod tests {
             &[DefaultPlugin {
                 name: "capsules",
                 github_url: "https://github.com/Mesh-LLM/capsules",
-                min_version: "v0.1.26"
+                min_version: "v0.1.26",
+                description: "Keeps a signed, digest-only record of each request this node serves, on the node's own disk.",
             }]
         );
     }
