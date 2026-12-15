@@ -116,15 +116,18 @@ pub struct SetupArgs {
     /// Run without prompting for interactive input.
     #[arg(long = "no-interactive")]
     pub no_interactive: bool,
-    /// Explicitly install this catalog plugin set instead of offering the
-    /// recommended one. Suppresses the plugin-set prompt.
+    /// Explicitly install this catalog plugin set instead of the recommended
+    /// one. Suppresses the plugin-set prompt.
     #[arg(
         long = "plugin-set",
         value_name = "NAME",
         conflicts_with_all = ["skip_plugin_install", "no_default_plugins"]
     )]
     pub plugin_set: Option<String>,
-    /// Skip optional plugin installation and its prompt.
+    /// Skip optional plugin installation and its prompt. Without it, an
+    /// unattended setup (--yes, --no-interactive, no terminal) installs the
+    /// recommended plugin set only if no plugin set has been offered or installed as a set in this plugin store yet (the store is per user); a later run does not
+    /// put back a plugin you removed (`mesh-llm plugins sets install` does).
     #[arg(long = "skip-plugin-install")]
     pub skip_plugin_install: bool,
     /// Deprecated alias for --skip-plugin-install. Bundled default
